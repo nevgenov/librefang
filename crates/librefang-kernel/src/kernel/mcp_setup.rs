@@ -349,6 +349,8 @@ impl LibreFangKernel {
             return McpConnectOutcome::NotConfigured;
         };
         if self.mcp_connection_requires_auth(server_name).await {
+            // Parked here too, not only in the sentinel arm below: reaching this arm means an earlier attempt already recorded `NeedsAuth`, so the server is waiting on a sign-in, and a record an earlier failure left in `Error` would keep the health loop retrying something it cannot connect.
+            self.mcp.mcp_health.mark_awaiting_auth(server_name);
             return McpConnectOutcome::NeedsAuth;
         }
         if self.mcp_connection_is_live(server_name).await {
@@ -365,6 +367,7 @@ impl LibreFangKernel {
             Err(e) => {
                 // The OAuth-needed signal is not a connect failure: the server answered 401 and the PKCE flow belongs to the UI, which records the state and waits for the operator.
                 // Reporting it as one would put a working-as-designed server into `Error`, which is also what makes the health loop tear down the connection a completed sign-in just established.
+                // It is parked as `Setup` instead, the status for a configured server whose credentials are the thing in the way.
                 if e == OAUTH_NEEDS_AUTH {
                     info!(
                         server = %server_name,
@@ -374,6 +377,7 @@ impl LibreFangKernel {
                         server_name.to_string(),
                         librefang_runtime::mcp_oauth::McpAuthState::NeedsAuth,
                     );
+                    self.mcp.mcp_health.mark_awaiting_auth(server_name);
                     return McpConnectOutcome::NeedsAuth;
                 }
                 self.mcp.mcp_health.report_error(server_name, e.clone());
@@ -489,6 +493,8 @@ impl LibreFangKernel {
 
         let removed = !removed_conns.is_empty();
         if removed {
+            // A record still saying `Ready` after its connection is gone is a server `/api/mcp/servers` counts as connected with nothing behind it — the same false reading #8864 was diagnosed from, in the other direction.
+            self.mcp.mcp_health.mark_not_connected(name);
             info!(server = %name, "MCP server disconnected");
 
             // Close each extracted connection after releasing the lock.
@@ -501,26 +507,14 @@ impl LibreFangKernel {
         removed
     }
 
-    /// Watch for OAuth completion by polling the vault for a stored access token.
+    /// Retry connecting one MCP server after the UI-driven OAuth flow stored tokens.
     ///
-    /// Polls every 10 seconds for up to 5 minutes. When a token appears, calls
-    /// `retry_mcp_connection` to establish the MCP connection.
+    /// The dial, its guards and every shared side effect belong to [`Self::connect_mcp_server_entry`]: it holds the barrier's read side, re-checks "needs auth" and "already connected" under that server's connect lock, and publishes or reports the outcome.
+    /// What is left here is the wording of the outcome plus the auth state the retry ends in.
     ///
-    /// Note: Currently unused — the API layer drives OAuth completion via the
-    /// callback endpoint. Retained for potential future use by non-API flows.
-    /// Retry connecting to a specific MCP server by name.
-    ///
-    /// Looks up the server config, builds an `McpServerConfig`, and attempts
-    /// to connect. On success, adds the connection and updates auth state.
+    /// No barrier guard is held around that call, and none must be: the entry takes the read side itself for the handshake, and tokio's `RwLock` is write-preferring, so a second read acquired by this task and then a third inside the entry is the deadlock its own documentation warns about — a queued writer waits for this task's read to drop while this task waits behind that writer for its next one.
+    /// The auth-state write below re-acquires the read side *after* the entry returned, which keeps it ordered against a config swap without nesting one read inside another.
     pub async fn retry_mcp_connection(self: &Arc<Self>, server_name: &str) {
-        let _barrier = self.mcp.mcp_connect_barrier.read().await;
-        if self.mcp_connection_requires_auth(server_name).await {
-            return;
-        }
-        if self.mcp_connection_is_live(server_name).await {
-            return;
-        }
-
         match self.connect_mcp_server_entry(server_name).await {
             McpConnectOutcome::Connected { tools } => {
                 info!(
@@ -528,14 +522,14 @@ impl LibreFangKernel {
                     tools,
                     "MCP server connected after OAuth"
                 );
-                // Update auth state to Authorized
-                self.mcp.mcp_auth_states.lock().await.insert(
-                    server_name.to_string(),
+                self.record_mcp_auth_state(
+                    server_name,
                     librefang_runtime::mcp_oauth::McpAuthState::Authorized {
                         expires_at: None,
                         tokens: None,
                     },
-                );
+                )
+                .await;
             }
             McpConnectOutcome::Failed { error } => {
                 warn!(
@@ -543,12 +537,13 @@ impl LibreFangKernel {
                     error = %error,
                     "MCP server retry after OAuth failed"
                 );
-                self.mcp.mcp_auth_states.lock().await.insert(
-                    server_name.to_string(),
+                self.record_mcp_auth_state(
+                    server_name,
                     librefang_runtime::mcp_oauth::McpAuthState::Error {
                         message: format!("Connection failed after auth: {error}"),
                     },
-                );
+                )
+                .await;
             }
             McpConnectOutcome::NoTransport => {
                 warn!(server = %server_name, "MCP server has no transport for retry")
@@ -559,6 +554,24 @@ impl LibreFangKernel {
             // Both mean another path already answered this retry's question — the server wants a sign-in, or it just got connected.
             McpConnectOutcome::NeedsAuth | McpConnectOutcome::AlreadyConnected => {}
         }
+    }
+
+    /// Record the auth state a post-OAuth retry ended in, under the barrier's read side.
+    ///
+    /// The read side is what orders this write against a config swap: [`Self::reload_mcp_servers`] clears the auth state of every server it removes or reconfigures, and does so under the write side, so a retry cannot write in the middle of that.
+    /// It does not make the write authoritative for a server the swap already removed — a state recorded for a name the list no longer holds stays until the name is added again, which clears it — and that residue is harmless because every reader of this map keys it by a name the config still carries.
+    /// Taking the read here rather than around the dial is deliberate; see [`Self::retry_mcp_connection`].
+    async fn record_mcp_auth_state(
+        &self,
+        server_name: &str,
+        state: librefang_runtime::mcp_oauth::McpAuthState,
+    ) {
+        let _barrier = self.mcp.mcp_connect_barrier.read().await;
+        self.mcp
+            .mcp_auth_states
+            .lock()
+            .await
+            .insert(server_name.to_string(), state);
     }
 
     /// Reload MCP server configs and (re)connect every server in config.toml.
@@ -702,6 +715,7 @@ impl LibreFangKernel {
                         );
                         0
                     }
+                    // `NotConfigured` leaves the record this arm's `register` made, and that residue is deliberate: between that `register` and this arm another reload may have re-added the name, and unregistering here would then drop a record whose dial is about to report `Ready` — the "live server indistinguishable from one nobody dialled" reading, which is worse than an `Available` record for a name the list does not carry.
                     McpConnectOutcome::NeedsAuth
                     | McpConnectOutcome::AlreadyConnected
                     | McpConnectOutcome::NotConfigured => 0,
@@ -725,6 +739,8 @@ impl LibreFangKernel {
             .cloned()
             .collect();
 
+        // Counted rather than taken from `removed.len()`: a name another reload re-added since the swap is skipped, and the summary below should not claim it was torn down.
+        let mut removed_count = 0usize;
         if !removed.is_empty() {
             // Extract the connections to remove so we can close them explicitly
             // after releasing the lock, preventing subprocess leaks on hot-reload. (#3800)
@@ -735,10 +751,24 @@ impl LibreFangKernel {
             // blocking everything.
             let mut conns_to_close: Vec<librefang_runtime::mcp::McpConnection> = Vec::new();
             for name in &removed {
+                // Steps 4 and 5 sit outside the barrier, so by now another reload may have re-added this name and dialled it: the `removed` set was computed from a list that is no longer authoritative.
+                // Re-checking under the read side makes it authoritative for the removal itself, so a name that is configured again keeps its fresh connection and health record instead of losing both behind that reload's back.
+                let _barrier = self.mcp.mcp_connect_barrier.read().await;
+                let still_absent = self
+                    .mcp
+                    .effective_mcp_servers
+                    .read()
+                    .map(|servers| !servers.iter().any(|s| &s.name == name))
+                    .unwrap_or(false);
+                if !still_absent {
+                    debug!(server = %name, "MCP server is configured again — keeping its connection");
+                    continue;
+                }
                 let server_op = self.mcp.connection_lock(name);
                 let _server_op = server_op.lock().await;
                 conns_to_close.extend(self.take_mcp_connections(name).await);
                 self.mcp.mcp_health.unregister(name);
+                removed_count += 1;
                 info!(server = %name, "MCP server disconnected (removed)");
             }
             // Close extracted connections after releasing the lock. (#3800)
@@ -748,8 +778,7 @@ impl LibreFangKernel {
         }
 
         info!(
-            "MCP reload: catalog={catalog_count}, {connected_count} new connections, {} removed",
-            removed.len()
+            "MCP reload: catalog={catalog_count}, {connected_count} new connections, {removed_count} removed"
         );
         Ok(connected_count)
     }
@@ -802,8 +831,8 @@ impl LibreFangKernel {
 
         match self.connect_mcp_wired(mcp_config).await {
             Ok(conn) => {
+                // `publish_mcp_connection` is the one place that turns a connection into a `Ready` record; repeating it here would only invite a future caller to keep one of the two in step with a third.
                 let tool_count = self.publish_mcp_connection(conn).await;
-                self.mcp.mcp_health.report_ok(id, tool_count);
                 info!(
                     server = %id,
                     tools = tool_count,
@@ -821,7 +850,6 @@ impl LibreFangKernel {
                 Ok(tool_count)
             }
             Err(e) => {
-                self.mcp.mcp_health.report_error(id, e.to_string());
                 metrics::counter!(
                     "librefang_mcp_reconnect_total",
                     "server" => id.to_string(),
@@ -834,13 +862,20 @@ impl LibreFangKernel {
                 // network fault when what they owe it is a sign-in. The pre-check above
                 // only catches a server *already* in `NeedsAuth`; this is the reconnect
                 // that discovers it.
+                //
+                // Checked before `report_error`, not after: this arm used to record the
+                // sentinel as a failure and then recognise it, which left the record in
+                // `Error` and made the health loop retry a server that cannot connect
+                // until a human signs in — while `GET /api/mcp/servers` reported it down.
                 if e == OAUTH_NEEDS_AUTH {
                     self.mcp.mcp_auth_states.lock().await.insert(
                         id.to_string(),
                         librefang_runtime::mcp_oauth::McpAuthState::NeedsAuth,
                     );
+                    self.mcp.mcp_health.mark_awaiting_auth(id);
                     return Err(McpReconnectError::NeedsAuth { id: id.to_string() });
                 }
+                self.mcp.mcp_health.report_error(id, e.to_string());
                 Err(McpReconnectError::ConnectFailed {
                     id: id.to_string(),
                     transport: failed_transport,
