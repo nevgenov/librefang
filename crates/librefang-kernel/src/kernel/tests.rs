@@ -8234,6 +8234,16 @@ async fn oauth_retry_does_not_deadlock_behind_a_queued_barrier_writer() {
         tokio::spawn(async move { kernel.retry_mcp_connection("retry-probe").await })
     };
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // Proves the retry is parked with the read already taken instead of trusting the sleep: with the read in hand, a write cannot be acquired.
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            kernel.mcp.mcp_connect_barrier.write()
+        )
+        .await
+        .is_err(),
+        "the retry has to be inside the entry, holding the barrier's read side, before the writer is queued"
+    );
 
     // A writer now queues behind that read; the barrier is FIFO, so it waits for every permit the retry still holds.
     let writer = {
@@ -8262,7 +8272,7 @@ async fn oauth_retry_does_not_deadlock_behind_a_queued_barrier_writer() {
 }
 
 /// A server that answers 401 is waiting for a sign-in, not broken.
-/// The reconnect path used to record the sentinel as `Error` and recognise it afterwards, which left the record reconnect-eligible forever: the health loop retried a server that cannot connect until a human acts, and `GET /api/mcp/servers` counted it as down.
+/// The reconnect path used to record the sentinel as `Error` and recognise it afterwards, which left the record reconnect-eligible forever: the health loop retried a server that cannot connect until a human acts, and `GET /api/mcp/health` kept reporting it as an error.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_oauth_pending_server_is_setup_and_not_reconnect_eligible() {
     use librefang_runtime::mcp_oauth::McpAuthState;
@@ -8347,7 +8357,7 @@ async fn an_oauth_pending_server_is_setup_and_not_reconnect_eligible() {
     kernel.shutdown();
 }
 
-/// `publish_mcp_connection` is the only thing that makes a record `Ready`, so the removal side has to be the only thing that unmakes it: otherwise `GET /api/mcp/servers` reports a connection that was explicitly torn down.
+/// `publish_mcp_connection` is the only thing that makes a record `Ready`, so the removal side has to be the only thing that unmakes it: otherwise `GET /api/mcp/health` and the catalog's install status keep claiming a server is up after its connection was torn down.
 #[tokio::test(flavor = "multi_thread")]
 async fn disconnect_clears_the_ready_health_record() {
     use librefang_types::config::{HttpCompatToolConfig, McpServerConfigEntry, McpTransportEntry};

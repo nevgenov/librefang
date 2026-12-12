@@ -493,7 +493,8 @@ impl LibreFangKernel {
 
         let removed = !removed_conns.is_empty();
         if removed {
-            // A record still saying `Ready` after its connection is gone is a server `/api/mcp/servers` counts as connected with nothing behind it — the same false reading #8864 was diagnosed from, in the other direction.
+            // A record still saying `Ready` after its connection is gone outlives what it described: `GET /api/mcp/health` keeps reporting the server as up with a tool count and a `connected_since`, and the catalog tile stays "ready".
+            // `GET /api/mcp/servers` enumerates the live pool, so it never shows this record in the first place.
             self.mcp.mcp_health.mark_not_connected(name);
             info!(server = %name, "MCP server disconnected");
 
@@ -509,7 +510,7 @@ impl LibreFangKernel {
 
     /// Retry connecting one MCP server after the UI-driven OAuth flow stored tokens.
     ///
-    /// The dial, its guards and every shared side effect belong to [`Self::connect_mcp_server_entry`]: it holds the barrier's read side, re-checks "needs auth" and "already connected" under that server's connect lock, and publishes or reports the outcome.
+    /// The dial, its guards and every shared side effect belong to `connect_mcp_server_entry`: it holds the barrier's read side, re-checks "needs auth" and "already connected" under that server's connect lock, and publishes or reports the outcome.
     /// What is left here is the wording of the outcome plus the auth state the retry ends in.
     ///
     /// No barrier guard is held around that call, and none must be: the entry takes the read side itself for the handshake, and tokio's `RwLock` is write-preferring, so a second read acquired by this task and then a third inside the entry is the deadlock its own documentation warns about — a queued writer waits for this task's read to drop while this task waits behind that writer for its next one.
@@ -754,12 +755,14 @@ impl LibreFangKernel {
                 // Steps 4 and 5 sit outside the barrier, so by now another reload may have re-added this name and dialled it: the `removed` set was computed from a list that is no longer authoritative.
                 // Re-checking under the read side makes it authoritative for the removal itself, so a name that is configured again keeps its fresh connection and health record instead of losing both behind that reload's back.
                 let _barrier = self.mcp.mcp_connect_barrier.read().await;
-                let still_absent = self
-                    .mcp
-                    .effective_mcp_servers
-                    .read()
-                    .map(|servers| !servers.iter().any(|s| &s.name == name))
-                    .unwrap_or(false);
+                let still_absent = {
+                    let effective = self
+                        .mcp
+                        .effective_mcp_servers
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    !effective.iter().any(|s| &s.name == name)
+                };
                 if !still_absent {
                     debug!(server = %name, "MCP server is configured again — keeping its connection");
                     continue;
@@ -866,7 +869,7 @@ impl LibreFangKernel {
                 // Checked before `report_error`, not after: this arm used to record the
                 // sentinel as a failure and then recognise it, which left the record in
                 // `Error` and made the health loop retry a server that cannot connect
-                // until a human signs in — while `GET /api/mcp/servers` reported it down.
+                // until a human signs in — while `GET /api/mcp/health` kept reporting it as an error.
                 if e == OAUTH_NEEDS_AUTH {
                     self.mcp.mcp_auth_states.lock().await.insert(
                         id.to_string(),

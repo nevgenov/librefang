@@ -134,7 +134,8 @@ impl McpHealth {
     /// Mark a server that is still configured but has no live connection — a manual disconnect, or a reload that replaced its config.
     ///
     /// `Available` is the status a configured server carries before its first dial, i.e. "nothing behind this name right now"; the alternatives would lie (`Error` claims a fault, `Setup` claims a missing credential).
-    /// `GET /api/mcp/servers` derives `total_connected` from `Ready`, so a record left at `Ready` here would report a connection that was explicitly torn down.
+    /// A record left at `Ready` here outlives the connection it described: `GET /api/mcp/health` keeps rendering it as an up server with a tool count and a `connected_since`, and `status_str_for_catalog` keeps the catalog tile at "ready".
+    /// `GET /api/mcp/servers` would not notice either way — it enumerates the live pool and cross-checks health only for servers that are still in it — so the health snapshot and the catalog, not that count, are what this transition protects.
     pub fn mark_not_connected(&mut self) {
         self.clear_live_connection();
         self.status = McpStatus::Available;
